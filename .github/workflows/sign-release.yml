@@ -1,0 +1,328 @@
+# Assinatura da release da ponte (docs/api/ponte-distribuicao.md 6.1, D20 e D21).
+# ESTE É O ÚNICO WORKFLOW DO REPOSITÓRIO PÚBLICO. Quem muda este arquivo é só o Murilo (main protegida).
+#
+# O build do repositório privado cria o rascunho SEM assinatura. Aqui:
+#   1. `conferir` (só leitura, sem aprovação): baixa os arquivos do rascunho, confere o CONJUNTO de
+#      arquivos (nada fora do esperado, nada obrigatório faltando), calcula o SHA-256 de cada um e
+#      compara, arquivo por arquivo, com a lista `sha256-list` do run do repositório privado.
+#   2. `assinar` (ambiente `ponte-release`, revisor obrigatório configurado no GitHub, NÃO aqui):
+#      baixa de novo, refaz o conjunto, os SHA-256 e a comparação com o build privado ANTES de
+#      qualquer assinatura, instala UM binário de versão e SHA-256 fixos, assina e sobe tudo no
+#      rascunho. NÃO publica: publicar é o botão "Publish release" do Murilo (9.5).
+#
+# O token de leitura do build (PONTE_BUILD_READ_TOKEN) é SECRET DO REPOSITÓRIO público (não do
+# ambiente `ponte-release`), porque o `conferir` roda sem aprovação e precisa dele; o `assinar`
+# usa o mesmo. A variable PONTE_BUILD_REPO (dono/repo do privado) também é do repositório. Sem o
+# token a conferência REPROVA, a não ser que se dispare com `modo_minimo` marcado (aí só o hash da
+# lista inteira, comparado à mão).
+#
+# Regras: sem npm, pnpm, yarn, `cargo build` nem `cargo install`; sem cache de nada; toda ação de
+# terceiros fixada pelo hash do commit (a tag exata vai no comentário). A chave do updater só
+# aparece nos passos que chamam o binário de assinar.
+name: Assinar release da ponte
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag do rascunho a assinar (ex.: v1.0.0)'
+        type: string
+        required: true
+      urgent:
+        description: 'Versão urgente (corrige falha de segurança): o modo rápido deixa de contar em 24 h, não em 14 dias (6.7)'
+        type: boolean
+        default: false
+      notes:
+        description: 'Notas curtas da versão (vão no latest.json)'
+        type: string
+        default: 'Nova versão da ponte do TapyBot.'
+      modo_minimo:
+        description: 'SÓ se não houver PONTE_BUILD_READ_TOKEN: aceita conferir só o hash da lista inteira (à mão) em vez de reprovar'
+        type: boolean
+        default: false
+
+concurrency:
+  group: sign-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # O binário que assina: UM só, de versão e SHA-256 fixos (D20). É o `cargo-tauri` OFICIAL da
+  # release `tauri-cli-v2.12.6` de tauri-apps/tauri (a mesma versão do @tauri-apps/cli do projeto),
+  # asset `cargo-tauri-x86_64-unknown-linux-gnu.tgz`. O SHA-256 veio do campo `digest` do asset na
+  # API do GitHub (09/12/2026), sem baixar o arquivo. O passo "Conferir os placeholders" reprova se
+  # algum valor virar TROCAR_ de novo. Para trocar de versão: nova release `tauri-cli-v*`, nova URL
+  # e o novo `digest` (gh api repos/tauri-apps/tauri/releases/tags/tauri-cli-vX.Y.Z).
+  SIGNER_VERSION: '2.12.6'
+  SIGNER_URL: 'https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.12.6/cargo-tauri-x86_64-unknown-linux-gnu.tgz'
+  SIGNER_SHA256: '057983293b14d88b29331f96b2e57ce9780f887e7a0b76e255844924f83118dc'
+  CI: 'true'
+
+jobs:
+  conferir:
+    name: 'Conferir o rascunho contra o build privado'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # write só pra enxergar o rascunho (o GitHub só lista rascunhos pra quem tem push); nenhum passo deste job escreve.
+      contents: write
+    outputs:
+      lista: ${{ steps.lista.outputs.sha256 }}
+    steps:
+      - name: Baixar os scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Confere o conjunto de assets antes de baixar (fora do esperado ou obrigatório faltando reprova).
+      # CONFERIR no primeiro uso: se o GITHUB_TOKEN com contents: read não enxergar o rascunho, este
+      # job passa a precisar de `contents: write` (o script avisa).
+      - name: Baixar os arquivos do rascunho
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: bash scripts/baixar-rascunho.sh "$GITHUB_REPOSITORY" "$TAG" rascunho
+
+      - name: Calcular a lista de SHA-256
+        id: lista
+        run: |
+          bash scripts/lista-sha256.sh rascunho > lista-calculada.txt
+          cat lista-calculada.txt
+          hash="$(sha256sum lista-calculada.txt | cut -d' ' -f1)"
+          echo "sha256=$hash" >> "$GITHUB_OUTPUT"
+          {
+            echo "### SHA-256 da lista inteira do rascunho"
+            echo
+            echo '```'
+            echo "$hash  lista-calculada.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Formato do artefato `sha256-list` do job `rascunho` do bridge-release.yml: ver o cabeçalho de
+      # scripts/comparar-lista-privada.sh. PONTE_BUILD_READ_TOKEN é secret do REPOSITÓRIO (este job
+      # roda sem aprovação). Sem o token reprova, salvo modo_minimo.
+      - name: Comparar com a lista do build privado (arquivo por arquivo)
+        id: privada
+        env:
+          GH_TOKEN: ${{ secrets.PONTE_BUILD_READ_TOKEN }}
+          BUILD_REPO: ${{ vars.PONTE_BUILD_REPO }}
+          TAG: ${{ inputs.tag }}
+          MODO_MINIMO: ${{ inputs.modo_minimo }}
+        run: bash scripts/comparar-lista-privada.sh "$TAG" lista-calculada.txt "$MODO_MINIMO"
+
+      - name: Resumo da conferência
+        env:
+          MODO: ${{ steps.privada.outputs.modo }}
+        run: |
+          if [ "$MODO" = "completo" ]; then
+            echo "Conferência automática ok: o rascunho tem exatamente os arquivos do build privado." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "**Modo mínimo:** compare o hash acima com o do resumo do job rascunho do repositório privado antes de aprovar o ambiente ponte-release." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  assinar:
+    name: 'Assinar e subir no rascunho'
+    needs: conferir
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Revisor obrigatório (o Murilo): configurado em Settings > Environments, não aqui. Os dois
+    # secrets da chave do updater moram neste ambiente (9.4).
+    environment: ponte-release
+    permissions:
+      # contents: write pra subir os arquivos no rascunho. Nada além disso.
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      URGENTE: ${{ inputs.urgent }}
+      NOTAS: ${{ inputs.notes }}
+    steps:
+      # Primeiro passo: nada acontece enquanto houver placeholder.
+      - name: Conferir os placeholders do binário de assinatura
+        run: |
+          for nome in SIGNER_VERSION SIGNER_URL SIGNER_SHA256; do
+            valor="${!nome}"
+            if [ -z "$valor" ] || [[ "$valor" == *TROCAR_* ]]; then
+              echo "$nome ainda é placeholder ($valor): o Murilo fixa versão, URL e SHA-256 do binário (9.4)"; exit 1
+            fi
+          done
+          if [[ "$SIGNER_URL" != https://* ]]; then
+            echo "SIGNER_URL tem que ser https"; exit 1
+          fi
+          if ! [[ "$SIGNER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "SIGNER_SHA256 tem que ter 64 caracteres hexadecimais minúsculos"; exit 1
+          fi
+
+      - name: Conferir a tag
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag fora do padrão vX.Y.Z: $TAG"; exit 1
+          fi
+          echo "VERSAO=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Baixar os scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Refaz a conferência do conjunto de arquivos (qualquer asset fora do esperado, ou obrigatório
+      # faltando, reprova) e baixa de novo.
+      - name: Baixar os arquivos do rascunho de novo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/baixar-rascunho.sh "$GITHUB_REPOSITORY" "$TAG" trabalho
+
+      - name: Refazer os SHA-256 e exigir igualdade com o conferir
+        env:
+          ESPERADO: ${{ needs.conferir.outputs.lista }}
+        run: |
+          bash scripts/lista-sha256.sh trabalho > lista-agora.txt
+          agora="$(sha256sum lista-agora.txt | cut -d' ' -f1)"
+          echo "agora:     $agora"
+          echo "conferir:  $ESPERADO"
+          if [ -z "$ESPERADO" ] || [ "$agora" != "$ESPERADO" ]; then
+            echo "o rascunho mudou entre o conferir e o assinar: reprovado"; exit 1
+          fi
+
+      # A comparação arquivo por arquivo com o build privado é REFEITA aqui, antes do primeiro
+      # passo de assinar (o `conferir` roda sem aprovação; este job é o que tem a chave).
+      # PONTE_BUILD_READ_TOKEN é secret do REPOSITÓRIO. Sem o token reprova, salvo modo_minimo.
+      - name: Comparar de novo com a lista do build privado (arquivo por arquivo)
+        env:
+          GH_TOKEN: ${{ secrets.PONTE_BUILD_READ_TOKEN }}
+          BUILD_REPO: ${{ vars.PONTE_BUILD_REPO }}
+          MODO_MINIMO: ${{ inputs.modo_minimo }}
+        run: bash scripts/comparar-lista-privada.sh "$TAG" lista-agora.txt "$MODO_MINIMO"
+
+      # Um binário só, de versão e SHA-256 fixos. Sem npm, pnpm, yarn, cargo build nem cargo install.
+      # O .tgz oficial é extraído e o executável `cargo-tauri` é achado dentro dele (tem que ser um só).
+      - name: Instalar o binário de assinatura (versão e SHA-256 fixos)
+        run: |
+          set -euo pipefail
+          pasta="$RUNNER_TEMP/signer"
+          mkdir -p "$pasta/extraido"
+          arquivo="$pasta/baixado"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$arquivo" "$SIGNER_URL"
+          echo "$SIGNER_SHA256  $arquivo" | sha256sum -c -
+          case "$SIGNER_URL" in
+            *.tgz | *.tar.gz)
+              tar -xzf "$arquivo" -C "$pasta/extraido"
+              achados="$(find "$pasta/extraido" -type f -name cargo-tauri)"
+              if [ -z "$achados" ] || [ "$(printf '%s\n' "$achados" | wc -l)" -ne 1 ]; then
+                echo "esperava exatamente um cargo-tauri dentro do pacote e achei: ${achados:-nenhum}"; exit 1
+              fi
+              mv "$achados" "$pasta/cargo-tauri"
+              ;;
+            *) mv "$arquivo" "$pasta/cargo-tauri" ;;
+          esac
+          chmod 0755 "$pasta/cargo-tauri"
+          "$pasta/cargo-tauri" --version | tee "$pasta/versao.txt"
+          grep -qF "$SIGNER_VERSION" "$pasta/versao.txt"
+
+      # 1) O .sig de cada arquivo de atualização, preso à versão (`--app-version`, pro
+      # requireSignedVersion do updater). A chave e a senha só existem neste passo e nos outros dois
+      # passos "Assinar ...". O `signer sign` lê TAURI_SIGNING_PRIVATE_KEY e
+      # TAURI_SIGNING_PRIVATE_KEY_PASSWORD do ambiente (confirmado no `--help` do CLI:
+      # [env: TAURI_SIGNING_PRIVATE_KEY=] e [env: TAURI_SIGNING_PRIVATE_KEY_PASSWORD=]).
+      # Obrigatórios (cada um com .sig): NSIS, MSI, AppImage e deb. Opcionais: Mac e arm64 sem tela.
+      - name: Assinar os arquivos de atualização
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then echo "secret da chave do updater vazio (9.4)"; exit 1; fi
+          assinar="$RUNNER_TEMP/signer/cargo-tauri"
+          cd trabalho
+          for arquivo in \
+            "tapybot-ponte_${VERSAO}_windows_x64-setup.exe" \
+            "tapybot-ponte_${VERSAO}_windows_x64.msi" \
+            "tapybot-ponte_${VERSAO}_macos_universal.app.tar.gz" \
+            "tapybot-ponte_${VERSAO}_linux_x64.AppImage" \
+            "tapybot-ponte_${VERSAO}_linux_x64.deb" \
+            "tapybot-ponte_${VERSAO}_linux_arm64_headless.tar.gz"; do
+            if [ -f "$arquivo" ]; then
+              "$assinar" signer sign --app-version "$VERSAO" "$arquivo"
+              test -s "$arquivo.sig"
+            elif [[ "$arquivo" == *macos_universal* ]]; then
+              echo "::notice::sem Mac nesta release (desligado até existirem os secrets APPLE_*): fica fora do latest.json e do downloads.json"
+            elif [[ "$arquivo" == *linux_arm64_headless* ]]; then
+              echo "::notice::sem pacote sem tela (arm64) nesta release"
+            else
+              echo "falta $arquivo no rascunho"; exit 1
+            fi
+          done
+
+      # 2) O install.sh daquela versão, com VERSION e TARBALL_SHA256 dentro. Ele AINDA NÃO EXISTE:
+      # sem `install.sh.tmpl` na raiz deste repositório o passo é pulado. (O modelo vem do
+      # repositório, nunca do rascunho: o conjunto do rascunho é fechado.)
+      # Marcadores do modelo: @@VERSION@@ e @@TARBALL_SHA256@@ (o SHA-256 do pacote sem tela).
+      - name: Gerar o install.sh (se houver modelo)
+        run: |
+          set -euo pipefail
+          if [ ! -f "install.sh.tmpl" ]; then
+            echo "::warning::sem install.sh.tmpl: pulando o install.sh (o do Raspberry ainda não existe)"
+            exit 0
+          fi
+          pacote="trabalho/tapybot-ponte_${VERSAO}_linux_arm64_headless.tar.gz"
+          test -f "$pacote" || { echo "install.sh precisa do pacote sem tela: falta $pacote"; exit 1; }
+          sha="$(sha256sum "$pacote" | cut -d' ' -f1)"
+          sed -e "s/@@VERSION@@/$VERSAO/g" -e "s/@@TARBALL_SHA256@@/$sha/g" install.sh.tmpl > trabalho/install.sh
+          chmod 0755 trabalho/install.sh
+
+      # 3) SHA256SUMS (lista TODOS os arquivos, inclusive o install.sh) e o SHA256SUMS.sig.
+      # Sem --app-version: só os arquivos de atualização levam a versão.
+      - name: Gerar o SHA256SUMS
+        run: bash scripts/gerar-manifestos.sh sums --dir trabalho
+
+      - name: Assinar o SHA256SUMS
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/signer/cargo-tauri" signer sign trabalho/SHA256SUMS
+          test -s trabalho/SHA256SUMS.sig
+
+      # 4) latest.json (formato exato da 6.3, uma chave por pacote: -nsis, -msi, -appimage e -deb, mais
+      # as genéricas) e o latest.json.sig. `signature` = conteúdo do .sig do próprio arquivo,
+      # `version` sem o v, URLs só em https://github.com/<repo>/releases/download/<tag>/.
+      - name: Gerar o latest.json
+        run: |
+          bash scripts/gerar-manifestos.sh latest --dir trabalho --version "$VERSAO" --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" --urgent "$URGENTE" --notes "$NOTAS"
+
+      - name: Assinar o latest.json
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/signer/cargo-tauri" signer sign trabalho/latest.json
+          test -s trabalho/latest.json.sig
+
+      # 5) downloads.json (6.4): só um índice pra página do site. O que vale é o SHA256SUMS assinado.
+      - name: Gerar o downloads.json
+        run: |
+          bash scripts/gerar-manifestos.sh downloads --dir trabalho --version "$VERSAO" --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY"
+
+      # Sobe tudo no RASCUNHO. NÃO publica. CONFERIR: se `gh release upload <tag>` não achar o
+      # rascunho pela tag, subir pelo id (API de uploads) com o mesmo --clobber.
+      - name: Subir os arquivos gerados no rascunho
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd trabalho
+          arquivos=(*.sig latest.json downloads.json SHA256SUMS)
+          if [ -f install.sh ]; then arquivos+=(install.sh); fi
+          gh release upload "$TAG" "${arquivos[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          {
+            echo "### Rascunho $TAG assinado"
+            echo
+            echo "Arquivos enviados: ${arquivos[*]}"
+            echo
+            echo "**Não foi publicado.** Próximo passo: testar o rascunho (9.5) e só então apertar \"Publish release\"."
+          } >> "$GITHUB_STEP_SUMMARY"
